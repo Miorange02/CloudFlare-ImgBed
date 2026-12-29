@@ -6,6 +6,8 @@
  */
 
 import { getDatabase } from '../../../utils/databaseAdapter.js';
+import { isFileRecord } from '../../../utils/fileId.js';
+import { stripSensitiveMetadata } from '../../../utils/metadata/metadataSecurity.js';
 
 // CORS 跨域响应头
 const corsHeaders = {
@@ -106,25 +108,14 @@ export async function onRequestGet(context) {
     const records = [];
     
     for (const item of listResult.keys) {
-      // 跳过管理相关的键（以 manage@ 开头）
-      if (item.name.startsWith('manage@')) {
-        continue;
-      }
-      
-      // 跳过分块数据键（以 chunk_ 开头）
-      if (item.name.startsWith('chunk_')) {
-        continue;
-      }
-
-      // 跳过没有元数据或有效时间戳的记录
-      if (!item.metadata || !item.metadata.TimeStamp) {
+      if (!isFileRecord(item.name, item.metadata)) {
         continue;
       }
 
       // 构建记录对象
       const record = {
         id: item.name,
-        metadata: item.metadata,
+        metadata: stripSensitiveMetadata(item.metadata),
       };
 
       // 如果需要包含 value 且是分块文件，读取 value

@@ -1,4 +1,11 @@
 import { getDatabase } from '../../../utils/databaseAdapter.js';
+import {
+    assetCdnSettings,
+    getAssetCdnFastState,
+    isAssetCdnEnabled,
+    isAssetCdnProvider,
+    verifyAssetCdnBuild,
+} from '../../../utils/assetCdn.js';
 
 export async function onRequest(context) {
     // 页面设置相关，GET方法读取设置，POST方法保存设置
@@ -15,36 +22,100 @@ export async function onRequest(context) {
 
     // GET读取设置
     if (request.method === 'GET') {
-        const settings = await getPageConfig(db, env)
+        const stored = JSON.parse(await db.get('manage@sysConfig@page') || '{}');
+        const url = new URL(request.url);
+
+        // 异步单独校验前端资源 CDN 可用性，避免阻塞网页设置加载
+        if (url.searchParams.get('assetCdnStatus') === '1') {
+            const verification = await verifyAssetCdnBuild(context, stored, { autoPersist: true });
+            const enabled = isAssetCdnEnabled(stored);
+            return new Response(JSON.stringify({
+                available: verification.available,
+                active: verification.available && enabled,
+                reason: verification.reason,
+            }), {
+                headers: {
+                    'content-type': 'application/json',
+                    'cache-control': 'no-store',
+                },
+            });
+        }
+
+        const settings = await getPageConfig(db, env, stored);
+        const fastState = await getAssetCdnFastState(context, stored);
+        settings.config.push(...assetCdnSettings(fastState, stored.assetCdnProvider));
 
         return new Response(JSON.stringify(settings), {
             headers: {
                 'content-type': 'application/json',
+                'cache-control': 'no-store',
             },
-        })
+        });
     }
 
     // POST保存设置
     if (request.method === 'POST') {
-        const body = await request.json()
-        const settings = body
+        const body = await request.json();
+        const stored = JSON.parse(await db.get('manage@sysConfig@page') || '{}');
+        const previousSettings = await getPageConfig(db, env, stored);
+        // Accept only the form controls, never a client-supplied build pin or upstream URL.
+        delete body.assetCdnEnabled;
+        delete body.assetCdnPin;
+        delete body.assetCdnProvider;
+        const toggle = body.config?.find(item => item.id === 'assetCdn');
+        const provider = body.config?.find(item => item.id === 'assetCdnProvider');
+        // Store user preferences separately from the verified build pin so upgrades and unrelated
+        // saves preserve opt-in and provider selection.
+        if (provider && !isAssetCdnProvider(provider.value)) {
+            return new Response('Invalid asset CDN provider', { status: 400 });
+        }
+        if (provider) {
+            body.assetCdnProvider = provider.value;
+        } else if (Object.hasOwn(stored, 'assetCdnProvider')) {
+            body.assetCdnProvider = stored.assetCdnProvider;
+        }
+        if (toggle || provider) {
+            body.config = body.config.filter(item => item.id !== 'assetCdn' && item.id !== 'assetCdnProvider');
+        }
+        const wasEnabled = isAssetCdnEnabled(stored);
+        if (toggle && typeof toggle.value !== 'boolean') {
+            return new Response('Invalid asset CDN setting', { status: 400 });
+        }
+        body.assetCdnEnabled = toggle ? toggle.value : wasEnabled;
+        // 仅在主动开启时等待校验。升级后的版本由后台校验，保存其他设置无需等待 npm。
+        if (body.assetCdnEnabled && !wasEnabled) {
+            const verification = await verifyAssetCdnBuild(context, stored);
+            if (!verification.available) {
+                return new Response('No matching official frontend build', { status: 409 });
+            }
+            body.assetCdnPin = { build: verification.build };
+        } else if (body.assetCdnEnabled && stored.assetCdnPin) {
+            body.assetCdnPin = stored.assetCdnPin;
+        }
+        const settings = processAnnouncementInfo(body, previousSettings);
+
         // 写入数据库
-        await db.put('manage@sysConfig@page', JSON.stringify(settings))
+        await db.put('manage@sysConfig@page', JSON.stringify(settings));
+        delete settings.assetCdnEnabled;
+        delete settings.assetCdnPin;
+        delete settings.assetCdnProvider;
 
         return new Response(JSON.stringify(settings), {
             headers: {
                 'content-type': 'application/json',
             },
-        })
+        });
     }
-
 }
 
-export async function getPageConfig(db, env) {
+export async function getPageConfig(db, env, stored) {
     const settings = {}
     // 读取数据库中的设置
-    const settingsStr = await db.get('manage@sysConfig@page')
-    const settingsKV = settingsStr ? JSON.parse(settingsStr) : {}
+    const settingsKV = stored ?? JSON.parse(await db.get('manage@sysConfig@page') || '{}');
+
+    if (Number.isFinite(Number(settingsKV.announcementRefreshAt))) {
+        settings.announcementRefreshAt = Number(settingsKV.announcementRefreshAt)
+    }
 
     const config = []
     settings.config = config
@@ -62,6 +133,19 @@ export async function getPageConfig(db, env) {
             id: 'siteIcon',
             label: '网站图标',
             label_en: 'Site Icon',
+            category: '全局设置',
+            category_en: 'Global Settings',
+        },
+        {
+            id: 'defaultLanguage',
+            label: '默认语言',
+            label_en: 'Default Language',
+            type: 'select',
+            options: [
+                { label: '简体中文', value: 'zh-CN', label_en: '简体中文' },
+                { label: 'English', value: 'en', label_en: 'English' },
+            ],
+            default: 'zh-CN',
             category: '全局设置',
             category_en: 'Global Settings',
         },
@@ -91,6 +175,17 @@ export async function getPageConfig(db, env) {
             category_en: 'Global Settings',
         },
         {
+            id: 'wallpaperEnabled',
+            label: '启用背景图',
+            label_en: 'Enable Background Image',
+            type: 'boolean',
+            default: true,
+            tooltip: '控制所有页面的背景图开关，关闭后将使用纯色背景',
+            tooltip_en: 'Toggle background images across all pages. When off, a solid color background will be used',
+            category: '全局设置',
+            category_en: 'Global Settings',
+        },
+        {
             id: 'bkInterval',
             label: '背景切换间隔',
             label_en: 'Background Interval',
@@ -114,8 +209,8 @@ export async function getPageConfig(db, env) {
             id: 'urlPrefix',
             label: '默认URL前缀',
             label_en: 'Default URL Prefix',
-            tooltip: '自定义URL前缀，如：https://img.a.com/file/，留空则使用当前域名 <br/> 设置后将应用于客户端和管理端',
-            tooltip_en: 'Custom URL prefix, e.g. https://img.a.com/file/. Leave empty to use current domain <br/> Applies to both client and admin',
+            tooltip: '自定义URL前缀，如：https://img.a.com/file/，留空则使用当前域名 <br/> 设置后将应用于客户端和管理端 <br/> 该选项用于CDN加速等场景，请确保自定义前缀可访问',
+            tooltip_en: 'Custom URL prefix, e.g. https://img.a.com/file/. Leave empty to use current domain <br/> Applies to both client and admin <br/> This option is intended for scenarios such as CDN acceleration. Make sure the custom prefix is accessible',
             category: '全局设置',
             category_en: 'Global Settings',
         },
@@ -296,8 +391,9 @@ export async function getPageConfig(db, env) {
             if (typeof parsedConfig === 'object' && parsedConfig !== null) {
                 // 搜索config中的id，如果存在则更新
                 for (let i = 0; i < config.length; i++) {
-                    if (parsedConfig[config[i].id]) {
-                        config[i].value = parsedConfig[config[i].id]
+                    const id = config[i].id
+                    if (Object.prototype.hasOwnProperty.call(parsedConfig, id)) {
+                        config[i].value = parsedConfig[id]
                     }
                 }
             }
@@ -313,6 +409,35 @@ export async function getPageConfig(db, env) {
         if (index !== -1) {
             config[index].value = item.value
         }
+    }
+
+    return settings
+}
+
+/**
+ * 处理公告内容及其刷新状态。
+ * 公告内容变化或管理员主动刷新时生成新版本；否则沿用旧版本，
+ * 确保修改标题、背景等无关设置不会让公告重复弹出。
+ */
+function processAnnouncementInfo(settings, previousSettings) {
+    const previousAnnouncement = Array.isArray(previousSettings.config)
+        ? previousSettings.config.find(item => item?.id === 'announcement')?.value ?? ''
+        : ''
+    const nextAnnouncement = Array.isArray(settings.config)
+        ? settings.config.find(item => item?.id === 'announcement')?.value ?? ''
+        : ''
+    const shouldRefreshAnnouncement =
+        previousAnnouncement !== nextAnnouncement || settings.refreshAnnouncement === true
+
+    // 该字段只是前端发来的单次操作指令，不应进入持久化配置。
+    delete settings.refreshAnnouncement
+
+    if (shouldRefreshAnnouncement) {
+        settings.announcementRefreshAt = Date.now()
+    } else if (previousSettings.announcementRefreshAt) {
+        settings.announcementRefreshAt = previousSettings.announcementRefreshAt
+    } else {
+        delete settings.announcementRefreshAt
     }
 
     return settings

@@ -1,16 +1,37 @@
-import { S3Client, GetObjectCommand } from "@aws-sdk/client-s3";
+import { usesS3Storage } from '../utils/storage/storageRouting.js';
+import { createS3Client, isHuggingFaceS3, normalizeS3UserAgent, readS3Object } from '../utils/storage/s3Client.js';
+import { GetObjectCommand, HeadObjectCommand } from "@aws-sdk/client-s3";
+import { getSignedUrl } from '@aws-sdk/s3-request-presigner';
 import { fetchSecurityConfig } from "../utils/sysConfig";
 import { TelegramAPI } from "../utils/storage/telegramAPI";
 import { DiscordAPI } from "../utils/storage/discordAPI";
 import { HuggingFaceAPI } from "../utils/storage/huggingfaceAPI";
-import { WebDAVAPI } from "../utils/storage/webdavAPI";
-import { resolveWebDAVConfig } from "../utils/webdavConfig";
+import { buildWebDAVUrl, WebDAVAPI } from "../utils/storage/webdavAPI";
 import {
     setCommonHeaders, setRangeHeaders, handleHeadRequest, getFileContent, isTgChannel,
     returnWithCheck, return404, returnBlockImg, isDomainAllowed, FILE_CACHE_CONTROL
 } from './fileTools';
 import { getDatabase } from '../utils/databaseAdapter.js';
+import { normalizeFileType } from '../utils/mimeTypes.js';
 import { authenticate, AUTH_SCOPE } from '../utils/auth/authCore.js';
+import {
+    resolveDiscordCredentials,
+    resolveHuggingFaceCredentials,
+    resolveS3Credentials,
+    resolveTelegramCredentials,
+    resolveWebDAVCredentials,
+} from '../utils/metadata/channelCredentials.js';
+import { buildCdnFileUrl } from '../utils/metadata/metadataView.js';
+import {
+    isExpired, getExpiresAt, capCacheControl, buildExpiringFileEtag, etagMatches, isMissingRecord
+} from '../utils/fileExpiryHelpers.js';
+import {
+    parseImageTransform,
+    transformImageRequestViaUrl,
+    transformImageResponse,
+    validateImageTransformRequest,
+    validateImageTransformSource,
+} from './imageTransform.js';
 
 
 export async function onRequest(context) {  // Contents of context object
@@ -33,11 +54,20 @@ export async function onRequest(context) {  // Contents of context object
     }
 
     // 读取安全配置，解析必要参数
-    const securityConfig = await fetchSecurityConfig(env);
+    const db = getDatabase(env);
+    const snapshot = data?.fileSnapshot ? await db.readFileSnapshot(fileId) : null;
+    context.fileSettings = snapshot?.settings ?? db;
+    const securityConfig = await fetchSecurityConfig(env, { settings: context.fileSettings });
     context.securityConfig = securityConfig;
 
     const url = new URL(request.url);
     context.url = url;
+
+    context.imageTransform = parseImageTransform(url, securityConfig.access);
+    const imageTransformError = validateImageTransformRequest(request, context.imageTransform);
+    if (imageTransformError) {
+        return imageTransformError;
+    }
 
     const Referer = request.headers.get('Referer')
     context.Referer = Referer;
@@ -50,8 +80,7 @@ export async function onRequest(context) {  // Contents of context object
     }
 
     // 从数据库中获取图片记录
-    const db = getDatabase(env);
-    const imgRecord = await db.getWithMetadata(fileId);
+    const imgRecord = snapshot ? snapshot.file : await db.getWithMetadata(fileId);
     if (!imgRecord) {
         return new Response('Error: Image Not Found', { status: 404 });
     }
@@ -61,9 +90,15 @@ export async function onRequest(context) {  // Contents of context object
         imgRecord.metadata = {};
     }
 
+    // 已到期但尚未被清理的文件按不存在处理，不依赖清理任务是否准时
+    if (isExpired(imgRecord.metadata)) {
+        return new Response('Error: Image Not Found', { status: 404 });
+    }
+    context.fileExpiresAt = getExpiresAt(imgRecord.metadata);
+
     const fileName = imgRecord.metadata?.FileName || fileId;
     const encodedFileName = encodeURIComponent(fileName);
-    const fileType = imgRecord.metadata?.FileType || null;
+    const fileType = normalizeFileType(imgRecord.metadata?.FileType) || null;
 
     // 检查文件可访问状态
     let accessRes = await returnWithCheck(context, imgRecord);
@@ -71,39 +106,95 @@ export async function onRequest(context) {  // Contents of context object
         return accessRes; // 如果不可访问，直接返回
     }
 
+    const imageSourceValidation = validateImageTransformSource(context.imageTransform, env, fileType, fileName);
+    if (imageSourceValidation?.response) {
+        return imageSourceValidation.response;
+    }
+    if (imageSourceValidation?.fallbackToOriginal) {
+        context.imageTransform = { requested: false };
+    }
+
+    // 未配置原生图片处理器时，通过同域名原图 URL 调用 Cloudflare
+    // Image Transformations。Worker 和 Docker 仍使用原有处理器。
+    const urlTransformResponse = await transformImageRequestViaUrl(context);
+    if (urlTransformResponse) {
+        return urlTransformResponse;
+    }
+
+    // 带有效期的文件：浏览器缓存过期后凭 ETag 向服务端确认，未变化时返回 304，不再读取存储
+    const etag = context.fileExpiresAt !== null && !context.imageTransform.requested
+        ? buildExpiringFileEtag(imgRecord.metadata)
+        : null;
+    if (etag && etagMatches(request.headers.get('If-None-Match'), etag)) {
+        return new Response(null, {
+            status: 304,
+            headers: { 'ETag': etag, 'Cache-Control': getFileCacheControl(context) },
+        });
+    }
+
+    return withEtag(await serveFileContent(context, imgRecord, fileId, encodedFileName, fileType), etag);
+}
+
+// 按存储渠道读取文件内容
+async function serveFileContent(context, imgRecord, fileId, encodedFileName, fileType) {
+    const { request, env, url } = context;
+
     /* Cloudflare R2渠道 */
     if (imgRecord.metadata?.Channel === 'CloudflareR2') {
-        return await handleR2File(context, fileId, encodedFileName, fileType);
+        const response = await handleR2File(context, fileId, encodedFileName, fileType);
+        return await transformImageResponse(context, response);
     }
 
     /* S3渠道 */
-    if (imgRecord.metadata?.Channel === "S3") {
-        return await handleS3File(context, imgRecord.metadata, encodedFileName, fileType);
+    if (usesS3Storage(imgRecord.metadata)) {
+        const response = await handleS3File(context, imgRecord.metadata, encodedFileName, fileType);
+        return await transformImageResponse(context, response);
     }
 
     /* Discord 渠道 */
     if (imgRecord.metadata?.Channel === 'Discord') {
         // 检查是否为分片文件
         if (imgRecord.metadata?.IsChunked === true) {
-            return await handleDiscordChunkedFile(context, imgRecord, encodedFileName, fileType);
+            const response = await handleDiscordChunkedFile(context, imgRecord, encodedFileName, fileType);
+            return await transformImageResponse(context, response);
         }
-        return await handleDiscordFile(context, imgRecord.metadata, encodedFileName, fileType);
+        const response = await handleDiscordFile(context, imgRecord.metadata, encodedFileName, fileType);
+        return await transformImageResponse(context, response);
     }
 
     /* HuggingFace 渠道 */
     if (imgRecord.metadata?.Channel === 'HuggingFace') {
-        return await handleHuggingFaceFile(context, imgRecord.metadata, encodedFileName, fileType);
+        const response = await handleHuggingFaceFile(context, imgRecord.metadata, encodedFileName, fileType);
+        return await transformImageResponse(context, response);
     }
 
     /* WebDAV 渠道 */
     if (imgRecord.metadata?.Channel === 'WebDAV') {
-        return await handleWebDAVFile(context, imgRecord.metadata, encodedFileName, fileType);
+        const response = await handleWebDAVFile(context, imgRecord.metadata, encodedFileName, fileType);
+        return await transformImageResponse(context, response);
     }
 
     /* 外链渠道 */
     if (imgRecord.metadata?.Channel === 'External') {
-        // 直接重定向到外链
-        return Response.redirect(imgRecord.metadata?.ExternalLink, 302);
+        if (!context.imageTransform.requested) {
+            // 未请求图片处理时维持原有的外链重定向逻辑
+            return Response.redirect(imgRecord.metadata?.ExternalLink, 302);
+        }
+
+        try {
+            const response = await fetch(imgRecord.metadata?.ExternalLink);
+            if (!response.ok) return response;
+
+            const headers = new Headers(response.headers);
+            setCommonHeaders(headers, encodedFileName, fileType, getFileCacheControl(context));
+            return await transformImageResponse(context, new Response(response.body, {
+                status: response.status,
+                statusText: response.statusText,
+                headers,
+            }));
+        } catch (error) {
+            return new Response(`Error: Failed to fetch external image - ${error.message}`, { status: 500 });
+        }
     }
 
     /* Telegram及Telegraph渠道 */
@@ -119,7 +210,8 @@ export async function onRequest(context) {  // Contents of context object
         } else if (imgRecord.metadata?.Channel === 'TelegramNew') {
             // 检查是否为分片文件
             if (imgRecord.metadata?.IsChunked === true) {
-                return await handleTelegramChunkedFile(context, imgRecord, encodedFileName, fileType);
+                const response = await handleTelegramChunkedFile(context, imgRecord, encodedFileName, fileType);
+                return await transformImageResponse(context, response);
             }
 
             TgFileID = imgRecord.metadata?.TgFileId;
@@ -130,8 +222,9 @@ export async function onRequest(context) {  // Contents of context object
         }
 
         // 获取TG图片真实地址（支持代理域名）
-        const TgBotToken = imgRecord.metadata?.TgBotToken || env.TG_BOT_TOKEN;
-        const TgProxyUrl = imgRecord.metadata?.TgProxyUrl || '';
+        const tgCredentials = await resolveTelegramCredentials(context.fileSettings, env, imgRecord.metadata);
+        const TgBotToken = tgCredentials.botToken;
+        const TgProxyUrl = tgCredentials.proxyUrl || '';
         const tgApi = new TelegramAPI(TgBotToken, TgProxyUrl);
         const filePath = await tgApi.getFilePath(TgFileID);
         if (filePath === null) {
@@ -162,9 +255,33 @@ export async function onRequest(context) {  // Contents of context object
             headers,
         });
 
-        return newRes;
+        return await transformImageResponse(context, newRes);
     } catch (error) {
         return new Response('Error: ' + error, { status: 500 });
+    }
+}
+
+function withEtag(response, etag) {
+    if (!etag || (response.status !== 200 && response.status !== 206)) {
+        return response;
+    }
+    const tagged = new Response(response.body, response);
+    tagged.headers.set('ETag', etag);
+    return tagged;
+}
+
+/**
+ * Worker 入口命中缓存后、返回前调用（见 deploy/worker/workerCache.js）
+ * 只有仍存在且永久的文件可以使用共享缓存：缓存写入后文件可能已被删除、改为有期限或到期
+ */
+export async function isCachedResponseServable(context) {
+    try {
+        const fileId = decodeURIComponent(context.params.path).split(',').join('/');
+        const record = await getDatabase(context.env).getWithMetadata(fileId);
+        return !isMissingRecord(record) && getExpiresAt(record.metadata) === null;
+    } catch (error) {
+        console.warn('Failed to validate cached file response:', error.message);
+        return false;
     }
 }
 
@@ -189,14 +306,15 @@ async function buildFileAccessContext(context) {
     return fileAccess;
 }
 
+// 带有效期的文件只允许私有缓存，且缓存时长不超过剩余有效时间
 function getFileCacheControl(context) {
-    return context.fileAccess?.cacheControl;
+    return capCacheControl(context.fileAccess?.cacheControl, context.fileExpiresAt);
 }
 
 function getChunkedFileCacheControl(context) {
     return getFileCacheControl(context) === FILE_CACHE_CONTROL.NO_STORE
         ? FILE_CACHE_CONTROL.NO_STORE
-        : FILE_CACHE_CONTROL.PRIVATE;
+        : capCacheControl(FILE_CACHE_CONTROL.PRIVATE, context.fileExpiresAt);
 }
 
 
@@ -205,8 +323,9 @@ async function handleTelegramChunkedFile(context, imgRecord, encodedFileName, fi
     const { env, request, url, Referer } = context;
 
     const metadata = imgRecord.metadata;
-    const TgBotToken = metadata.TgBotToken || env.TG_BOT_TOKEN;
-    const TgProxyUrl = metadata.TgProxyUrl || '';
+    const tgCredentials = await resolveTelegramCredentials(context.fileSettings, env, metadata);
+    const TgBotToken = tgCredentials.botToken;
+    const TgProxyUrl = tgCredentials.proxyUrl || '';
 
     // 从KV的value中读取分片信息
     let chunks = [];
@@ -393,11 +512,11 @@ async function fetchTelegramChunkWithRetry(botToken, chunk, proxyUrl = '', maxRe
 
 // 处理 Discord 渠道分片文件读取
 async function handleDiscordChunkedFile(context, imgRecord, encodedFileName, fileType) {
-    const { request, url, Referer } = context;
+    const { env, request, url, Referer } = context;
 
     const metadata = imgRecord.metadata;
-    const botToken = metadata.DiscordBotToken;
-    const proxyUrl = metadata.DiscordProxyUrl;
+    const discordCredentials = await resolveDiscordCredentials(context.fileSettings, env, metadata);
+    const discordAPI = new DiscordAPI(discordCredentials.botToken, discordCredentials.proxyUrl);
 
     // 从KV的value中读取分片信息
     let chunks = [];
@@ -495,7 +614,7 @@ async function handleDiscordChunkedFile(context, imgRecord, encodedFileName, fil
                         }
 
                         // 获取分片数据（每次通过 API 获取新的附件 URL）
-                        const chunkData = await fetchDiscordChunkWithRetry(botToken, metadata.DiscordChannelId, chunk, proxyUrl, 3);
+                        const chunkData = await fetchDiscordChunkWithRetry(discordAPI, discordCredentials.channelId, chunk);
                         if (!chunkData) {
                             throw new Error(`Failed to fetch Discord chunk ${chunk.index} after retries`);
                         }
@@ -545,23 +664,10 @@ async function handleDiscordChunkedFile(context, imgRecord, encodedFileName, fil
 }
 
 // 带重试机制的Discord分片获取函数（每次通过 API 获取新的附件 URL）
-async function fetchDiscordChunkWithRetry(botToken, channelId, chunk, proxyUrl, maxRetries = 3) {
+async function fetchDiscordChunkWithRetry(discordAPI, channelId, chunk, maxRetries = 3) {
     for (let attempt = 0; attempt < maxRetries; attempt++) {
         try {
-            // 通过 Discord API 获取新的附件 URL（因为 URL 会在约24小时后过期）
-            const discordAPI = new DiscordAPI(botToken);
-            let fileUrl = await discordAPI.getFileURL(channelId, chunk.messageId);
-
-            if (!fileUrl) {
-                throw new Error('Failed to get attachment URL from Discord API');
-            }
-
-            // 如果配置了代理 URL，替换 Discord CDN 域名
-            if (proxyUrl) {
-                fileUrl = fileUrl.replace('https://cdn.discordapp.com', `https://${proxyUrl}`);
-            }
-
-            const response = await fetch(fileUrl);
+            const response = await discordAPI.getFileContent(channelId, chunk.messageId);
 
             if (!response.ok) {
                 throw new Error(`HTTP ${response.status}: ${response.statusText}`);
@@ -609,7 +715,9 @@ async function handleR2File(context, fileId, encodedFileName, fileType) {
         const range = request.headers.get('Range');
         let object;
 
-        if (range) {
+        if (request.method === 'HEAD') {
+            object = await R2DataBase.head(fileId);
+        } else if (range) {
             // 处理Range请求
             const matches = range.match(/bytes=(\d+)-(\d*)/);
             if (matches) {
@@ -639,6 +747,7 @@ async function handleR2File(context, fileId, encodedFileName, fileType) {
 
         const headers = new Headers();
         object.writeHttpMetadata(headers);
+        headers.set('Content-Length', String(object.size));
         setCommonHeaders(headers, encodedFileName, fileType, getFileCacheControl(context));
 
         // 处理HEAD请求
@@ -667,155 +776,89 @@ async function handleR2File(context, fileId, encodedFileName, fileType) {
     }
 }
 
-// 处理S3文件读取
+// S3 优先从渠道 CDN 读取，回源时复用同一份渠道配置。
 async function handleS3File(context, metadata, encodedFileName, fileType) {
-    const { Referer, url, request } = context;
-
-    // 检查是否配置了 CDN 文件完整路径
-    const cdnFileUrl = metadata?.S3CdnFileUrl;
-
-    // 如果配置了 CDN 文件路径，通过 CDN 读取文件
-    if (cdnFileUrl) {
-        try {
-            // 处理 HEAD 请求
-            if (request.method === 'HEAD') {
-                const headers = new Headers();
-                setCommonHeaders(headers, encodedFileName, fileType, getFileCacheControl(context));
-                return handleHeadRequest(headers);
-            }
-
-            // 构建请求头
-            const fetchHeaders = {};
-
-            // 支持 Range 请求
-            const range = request.headers.get('Range');
-            if (range) {
-                fetchHeaders['Range'] = range;
-            }
-
-            // 通过 CDN 获取文件（直接使用完整路径，无需拼接）
-            const response = await fetch(cdnFileUrl, {
-                method: 'GET',
-                headers: fetchHeaders
-            });
-
-            if (!response.ok && response.status !== 206) {
-                // CDN 读取失败，回退到 S3 API
-                console.warn(`CDN fetch failed (${response.status}), falling back to S3 API`);
-                return await handleS3FileViaAPI(context, metadata, encodedFileName, fileType);
-            }
-
-            // 构建响应头
-            const headers = new Headers();
-            setCommonHeaders(headers, encodedFileName, fileType, getFileCacheControl(context));
-
-            // 复制相关头部
-            if (response.headers.get('Content-Length')) {
-                headers.set('Content-Length', response.headers.get('Content-Length'));
-            }
-            if (response.headers.get('Content-Range')) {
-                headers.set('Content-Range', response.headers.get('Content-Range'));
-            }
-
-            return new Response(response.body, {
-                status: response.status,
-                headers
-            });
-
-        } catch (error) {
-            // CDN 读取出错，回退到 S3 API
-            console.error(`CDN fetch error: ${error.message}, falling back to S3 API`);
-            return await handleS3FileViaAPI(context, metadata, encodedFileName, fileType);
-        }
-    }
-
-    // 没有配置 CDN 文件路径，使用 S3 API
-    return await handleS3FileViaAPI(context, metadata, encodedFileName, fileType);
-}
-
-// 通过 S3 API 读取文件
-async function handleS3FileViaAPI(context, metadata, encodedFileName, fileType) {
-    const { Referer, url, request } = context;
-
-    const s3Client = new S3Client({
-        region: metadata?.S3Region || "auto",
-        endpoint: metadata?.S3Endpoint,
-        credentials: {
-            accessKeyId: metadata?.S3AccessKeyId,
-            secretAccessKey: metadata?.S3SecretAccessKey
-        },
-        forcePathStyle: metadata?.S3PathStyle || false
-    });
-
-    const bucketName = metadata?.S3BucketName;
-    const key = metadata?.S3FileKey;
+    const { request, env } = context;
+    const headers = new Headers();
+    setCommonHeaders(headers, encodedFileName, fileType, getFileCacheControl(context));
+    const range = request.method === 'GET' ? request.headers.get('Range') : null;
 
     try {
-        // 检查Range请求头
-        const range = request.headers.get('Range');
-        const commandParams = {
-            Bucket: bucketName,
-            Key: key
-        };
-
-        if (range) {
-            // 添加Range参数用于部分内容请求
-            commandParams.Range = range;
+        const channel = await resolveS3Credentials(context.fileSettings, env, metadata);
+        const cdnUrl = buildCdnFileUrl(channel.cdnDomain, channel.key);
+        let response;
+        if (cdnUrl) {
+            if (request.method === 'HEAD') return handleHeadRequest(headers);
+            try {
+                response = await fetch(cdnUrl, { headers: range ? { Range: range } : {} });
+                if (!response.ok && response.status !== 416) {
+                    await response.body?.cancel();
+                    response = null;
+                }
+            } catch {
+                response = null;
+            }
         }
 
-        const command = new GetObjectCommand(commandParams);
-        const response = await s3Client.send(command);
-
-        // 设置响应头
-        const headers = new Headers();
-        setCommonHeaders(headers, encodedFileName, fileType, getFileCacheControl(context));
-
-        // 设置Content-Length和Content-Range头
-        if (response.ContentLength) {
-            headers.set('Content-Length', response.ContentLength.toString());
+        response ??= await fetchS3Object(channel, env, request.method, range);
+        const contentRange = response.headers.get('Content-Range');
+        if (contentRange) headers.set('Content-Range', contentRange);
+        if (response.status === 416) {
+            await response.body?.cancel();
+            headers.set('Cache-Control', 'no-store');
+            return new Response(null, { status: 416, headers });
+        }
+        if (!response.ok) {
+            await response.body?.cancel();
+            console.error('Failed to fetch from S3', response.status);
+            return new Response('Error: Failed to fetch from S3', { status: 500 });
         }
 
-        if (response.ContentRange) {
-            headers.set('Content-Range', response.ContentRange);
-        }
-
-        // 处理HEAD请求
-        if (request.method === 'HEAD') {
-            return handleHeadRequest(headers);
-        }
-
-        // 返回响应，支持流式传输
-        const statusCode = range ? 206 : 200; // Range请求返回206 Partial Content
-        return new Response(response.Body, {
-            status: statusCode,
-            headers
-        });
-
+        const length = response.headers.get('Content-Length');
+        if (length !== null) headers.set('Content-Length', length);
+        if (request.method === 'HEAD') return handleHeadRequest(headers);
+        // 上游可以忽略 Range 并返回完整文件，此时保留 200。
+        return new Response(response.body, { status: response.status, headers });
     } catch (error) {
-        return new Response(`Error: Failed to fetch from S3 - ${error.message}`, { status: 500 });
+        // 预签名地址包含临时访问凭据，避免把请求地址写入日志或响应。
+        console.error('Failed to fetch from S3', error.$metadata?.httpStatusCode ?? error.name);
+        return new Response('Error: Failed to fetch from S3', { status: 500 });
     }
 }
 
+async function fetchS3Object(channel, env, method, range) {
+    const client = createS3Client(channel);
+    const params = { Bucket: channel.bucketName, Key: channel.key };
+
+    if (range && env.SERVER_RUNTIME !== 'node' && !isHuggingFaceS3(channel.endpoint)) {
+        // Cloudflare 回源时可能调整 Range。先为对象生成短期读取地址，再请求所需字节。
+        const url = await getSignedUrl(client, new GetObjectCommand(params), { expiresIn: 60 });
+        const headers = new Headers({ Range: range, 'Accept-Encoding': 'identity' });
+        const userAgent = normalizeS3UserAgent(channel.userAgent);
+        if (userAgent) headers.set('User-Agent', userAgent);
+        return fetch(url, { headers, redirect: 'manual' });
+    }
+
+    if (range) params.Range = range;
+    const command = method === 'HEAD' ? new HeadObjectCommand(params) : new GetObjectCommand(params);
+    return readS3Object(client, channel, command);
+}
 
 // 处理 Discord 文件读取
 async function handleDiscordFile(context, metadata, encodedFileName, fileType) {
     const { env, request, url, Referer } = context;
 
     try {
+        const discordCredentials = await resolveDiscordCredentials(context.fileSettings, env, metadata);
         // 每次读取都通过 API 获取新的附件 URL（因为 Discord 附件 URL 会在约24小时后过期）
         let fileUrl = null;
-        if (metadata.DiscordMessageId && metadata.DiscordChannelId && metadata.DiscordBotToken) {
-            const discordAPI = new DiscordAPI(metadata.DiscordBotToken);
-            fileUrl = await discordAPI.getFileURL(metadata.DiscordChannelId, metadata.DiscordMessageId);
+        if (discordCredentials.messageId && discordCredentials.channelId && discordCredentials.botToken) {
+            const discordAPI = new DiscordAPI(discordCredentials.botToken, discordCredentials.proxyUrl);
+            fileUrl = await discordAPI.getFileURL(discordCredentials.channelId, discordCredentials.messageId);
         }
 
         if (!fileUrl) {
             return new Response('Error: Discord file URL not found', { status: 500 });
-        }
-
-        // 如果配置了代理 URL，替换 Discord CDN 域名
-        if (metadata.DiscordProxyUrl) {
-            fileUrl = fileUrl.replace('https://cdn.discordapp.com', `https://${metadata.DiscordProxyUrl}`);
         }
 
         // 处理 HEAD 请求
@@ -866,25 +909,30 @@ async function handleDiscordFile(context, metadata, encodedFileName, fileType) {
 
 // 处理 HuggingFace 文件读取
 async function handleHuggingFaceFile(context, metadata, encodedFileName, fileType) {
-    const { request, url, Referer } = context;
+    const { env, request, url, Referer } = context;
 
     try {
-        const hfRepo = metadata.HfRepo;
-        const hfFilePath = metadata.HfFilePath;
-        const hfToken = metadata.HfToken;
-        const hfIsPrivate = metadata.HfIsPrivate || false;
+        const hfCredentials = await resolveHuggingFaceCredentials(context.fileSettings, env, metadata);
+        const hfRepo = hfCredentials.repo;
+        const hfFilePath = hfCredentials.filePath;
+        const hfToken = hfCredentials.token;
+        const hfIsPrivate = hfCredentials.isPrivate || false;
 
         if (!hfRepo || !hfFilePath) {
             return new Response('Error: HuggingFace file info not found', { status: 500 });
         }
 
         // 构建文件 URL
-        const fileUrl = metadata.HfFileUrl || `https://huggingface.co/datasets/${hfRepo}/resolve/main/${hfFilePath}`;
+        const fileUrl = `https://huggingface.co/datasets/${hfRepo}/resolve/main/${hfFilePath}`;
+        const fileSize = HuggingFaceAPI.getMetadataFileSize(metadata);
 
         // 处理 HEAD 请求
         if (request.method === 'HEAD') {
             const headers = new Headers();
             setCommonHeaders(headers, encodedFileName, fileType, getFileCacheControl(context));
+            if (fileSize) {
+                headers.set('Content-Length', fileSize.toString());
+            }
             return handleHeadRequest(headers);
         }
 
@@ -939,8 +987,9 @@ async function handleWebDAVFile(context, metadata, encodedFileName, fileType) {
     const { request, url, Referer } = context;
 
     try {
-        const filePath = metadata.WebDAVFilePath;
-        const publicUrl = metadata.WebDAVPublicUrl;
+        const webdavCredentials = await resolveWebDAVCredentials(context.fileSettings, context.env, metadata);
+        const filePath = webdavCredentials.filePath;
+        const publicUrl = getWebDAVPublicFileUrl(webdavCredentials, filePath);
 
         if (!filePath && !publicUrl) {
             return new Response('Error: WebDAV file info not found', { status: 500 });
@@ -961,13 +1010,24 @@ async function handleWebDAVFile(context, metadata, encodedFileName, fileType) {
                 method: request.method === 'HEAD' ? 'HEAD' : 'GET',
                 headers: fetchHeaders,
             });
+
+            if (!response.ok && response.status !== 206 && response.status !== 304 && webdavCredentials.baseUrl && filePath) {
+                try {
+                    const webdavAPI = new WebDAVAPI(webdavCredentials);
+                    response = await webdavAPI.getFile(filePath, {
+                        method: request.method === 'HEAD' ? 'HEAD' : 'GET',
+                        headers: fetchHeaders,
+                    });
+                } catch (fallbackError) {
+                    console.warn('WebDAV public URL fallback failed:', fallbackError.message);
+                }
+            }
         } else {
-            const webdavConfig = await resolveWebDAVConfig(context.env, metadata);
-            if (!webdavConfig) {
+            if (!webdavCredentials.baseUrl || !filePath) {
                 return new Response('Error: WebDAV channel config not found', { status: 500 });
             }
 
-            const webdavAPI = new WebDAVAPI(webdavConfig);
+            const webdavAPI = new WebDAVAPI(webdavCredentials);
             response = await webdavAPI.getFile(filePath, {
                 method: request.method === 'HEAD' ? 'HEAD' : 'GET',
                 headers: fetchHeaders,
@@ -1002,4 +1062,16 @@ async function handleWebDAVFile(context, metadata, encodedFileName, fileType) {
     } catch (error) {
         return new Response(`Error: Failed to fetch from WebDAV - ${error.message}`, { status: 500 });
     }
+}
+
+function getWebDAVPublicFileUrl(webdavCredentials, filePath) {
+    if (webdavCredentials.publicUrl && filePath) {
+        try {
+            return buildWebDAVUrl(webdavCredentials.publicUrl, filePath);
+        } catch (error) {
+            console.warn('Invalid WebDAV public URL config:', error.message);
+        }
+    }
+
+    return '';
 }

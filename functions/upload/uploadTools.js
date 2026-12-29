@@ -1,7 +1,13 @@
+import { hfBucketAsS3 } from '../utils/storage/storageRouting.js';
 import { fetchSecurityConfig } from "../utils/sysConfig";
 import { purgeCFCache, purgeRandomFileListCache, purgePublicFileListCache } from "../utils/purgeCache";
-import { addFileToIndex } from "../utils/indexManager.js";
+import { fileSaves } from '../utils/database/fileChanges.js';
 import { getDatabase } from '../utils/databaseAdapter.js';
+import { fileDatabaseOperation } from '../utils/database/errors.js';
+import { resolveFileExt } from '../utils/mimeTypes.js';
+import { isUploadFormatAllowed } from '../utils/uploadFormat.js';
+import { analyzeUploadedImage } from '../utils/ai/uploadAnalysis.js';
+export { isExtValid, resolveFileExt } from '../utils/mimeTypes.js';
 
 // 统一的响应创建函数
 export function createResponse(body, options = {}) {
@@ -21,6 +27,42 @@ export function createResponse(body, options = {}) {
     });
 }
 
+export async function saveUploadRecord(db, fileId, metadata, value = '') {
+    const changes = fileSaves(db);
+    await fileDatabaseOperation('DATABASE_WRITE', () => changes.save(fileId, value, metadata));
+    return changes;
+}
+
+export function uploadDatabaseError(error) {
+    const { operation, code } = error;
+    console.error('Upload database error:', operation, code, error.cause?.message);
+    const messages = {
+        DATABASE_READ: 'Failed to read upload settings or file records.',
+        DATABASE_WRITE: 'Could not confirm that the file record was saved.',
+        DATABASE_LABEL: 'File record saved, but the moderation result could not be saved.',
+        FILE_CHANGED: 'File changed during moderation.',
+    };
+    return createResponse(JSON.stringify({ error: messages[operation], code, operation, retryable: false }), {
+        status: 500, headers: { 'Content-Type': 'application/json' }
+    });
+}
+
+// 普通上传和分块合并共用成功响应格式，默认保留数组形式。
+export function createUploadResponse(context, results) {
+    const body = context.url.searchParams.get('responseFormat') === 'object' ? results[0] : results;
+    return createResponse(JSON.stringify(body), {
+        headers: { 'Content-Type': 'application/json' }
+    });
+}
+
+export function checkUploadFormat(fileName, uploadConfig) {
+    if (isUploadFormatAllowed(fileName, uploadConfig?.fileFormat)) return null;
+    return createResponse(JSON.stringify({
+        code: 'UPLOAD_FORMAT_NOT_ALLOWED',
+        error: 'This file format is not allowed for upload',
+    }), { status: 400, headers: { 'Content-Type': 'application/json' } });
+}
+
 // 生成短链接
 export function generateShortId(length = 8) {
     const chars = 'ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789';
@@ -31,35 +73,82 @@ export function generateShortId(length = 8) {
     return result;
 }
 
-// 获取IP地址
-export async function getIPAddress(ip) {
-    let address = '未知';
+export async function getUploadIpMetadata(ip, securityConfig) {
+    const { recordUploadIp, ipQuery } = securityConfig.upload;
+    if (!recordUploadIp || !ip) return {};
+
+    const metadata = { UploadIP: ip };
+    if (ipQuery?.enabled && ipQuery.channel === 'customApi') {
+        metadata.UploadAddress = await queryIpLocation(ip, ipQuery.customApi);
+    }
+    return metadata;
+}
+
+const UNKNOWN_IP_ADDRESS = '未知';
+
+async function queryIpLocation(ip, customApi) {
     try {
-        const ipInfo = await fetch(`https://apimobile.meituan.com/locate/v2/ip/loc?rgeo=true&ip=${ip}`);
-        const ipData = await ipInfo.json();
-
-        if (ipInfo.ok && ipData.data) {
-            const lng = ipData.data?.lng || 0;
-            const lat = ipData.data?.lat || 0;
-
-            // 读取具体地址
-            const addressInfo = await fetch(`https://apimobile.meituan.com/group/v1/city/latlng/${lat},${lng}?tag=0`);
-            const addressData = await addressInfo.json();
-
-            if (addressInfo.ok && addressData.data) {
-                // 根据各字段是否存在，拼接地址
-                address = [
-                    addressData.data.detail,
-                    addressData.data.city,
-                    addressData.data.province,
-                    addressData.data.country
-                ].filter(Boolean).join(', ');
-            }
+        if (!customApi?.url) {
+            return UNKNOWN_IP_ADDRESS;
         }
+
+        const responseFields = Array.isArray(customApi.responseFields)
+            ? customApi.responseFields
+                .map(field => typeof field === 'string' ? field : field?.path || '')
+                .filter(Boolean)
+            : [];
+        if (responseFields.length === 0) {
+            return UNKNOWN_IP_ADDRESS;
+        }
+
+        const replaceIpPlaceholder = value => String(value ?? '').replace(/\{ip\}/g, ip);
+        const queryUrl = new URL(replaceIpPlaceholder(customApi.url));
+        const paramList = Array.isArray(customApi.params) ? customApi.params : [];
+        for (const param of paramList) {
+            const key = replaceIpPlaceholder(param?.key || '');
+            if (!key) continue;
+            queryUrl.searchParams.append(key, replaceIpPlaceholder(param?.value || ''));
+        }
+
+        const response = await fetch(queryUrl.toString());
+        if (!response.ok) {
+            return UNKNOWN_IP_ADDRESS;
+        }
+
+        const data = JSON.parse((await response.text()).trim());
+        const formatValue = value => {
+            if (Array.isArray(value)) {
+                return value.map(formatValue).filter(Boolean).join(', ');
+            }
+            if (typeof value === 'object' && value !== null) {
+                return JSON.stringify(value);
+            }
+            return String(value ?? '').trim();
+        };
+
+        const address = responseFields
+            .map(path => {
+                const value = String(path)
+                    .replace(/\[(\d+)\]/g, '.$1')
+                    .split('.')
+                    .map(segment => segment.trim())
+                    .filter(Boolean)
+                    .reduce((current, segment) => {
+                        if (current === undefined || current === null) return undefined;
+                        return current[segment];
+                    }, data);
+
+                if (value === undefined || value === null || value === '') return '';
+                return formatValue(value);
+            })
+            .filter(Boolean)
+            .join('，');
+
+        return address || UNKNOWN_IP_ADDRESS;
     } catch (error) {
         console.error('Error fetching IP address:', error);
+        return UNKNOWN_IP_ADDRESS;
     }
-    return address;
 }
 
 // 处理文件名中的特殊字符
@@ -123,36 +212,6 @@ export function sanitizeUploadFolder(folder) {
 
     return sanitizedSegments.join('/');
 }
-
-// 检查文件扩展名是否有效
-export function isExtValid(fileExt) {
-    return ['jpeg', 'jpg', 'png', 'gif', 'webp',
-        'mp4', 'mp3', 'ogg',
-        'mp3', 'wav', 'flac', 'aac', 'opus',
-        'doc', 'docx', 'ppt', 'pptx', 'xls', 'xlsx', 'pdf',
-        'txt', 'md', 'json', 'xml', 'html', 'css', 'js', 'ts', 'go', 'java', 'php', 'py', 'rb', 'sh', 'bat', 'cmd', 'ps1', 'psm1', 'psd', 'ai', 'sketch', 'fig', 'svg', 'eps', 'zip', 'rar', '7z', 'tar', 'gz', 'bz2', 'xz', 'apk', 'exe', 'msi', 'dmg', 'iso', 'torrent', 'webp', 'ico', 'svg', 'ttf', 'otf', 'woff', 'woff2', 'eot', 'apk', 'crx', 'xpi', 'deb', 'rpm', 'jar', 'war', 'ear', 'img', 'iso', 'vdi', 'ova', 'ovf', 'qcow2', 'vmdk', 'vhd', 'vhdx', 'pvm', 'dsk', 'hdd', 'bin', 'cue', 'mds', 'mdf', 'nrg', 'ccd', 'cif', 'c2d', 'daa', 'b6t', 'b5t', 'bwt', 'isz', 'isz', 'cdi', 'flp', 'uif', 'xdi', 'sdi'
-    ].includes(fileExt);
-}
-/**
- * 从文件名和文件类型中解析出有效的文件扩展名
- * @param {string} fileName - 文件名
- * @param {string} fileType - MIME 类型，如 'image/png'
- * @returns {string} 文件扩展名
- */
-export function resolveFileExt(fileName, fileType = 'application/octet-stream') {
-    let fileExt = fileName.split('.').pop();
-    if (fileExt && fileExt !== fileName && isExtValid(fileExt)) {
-        return fileExt;
-    }
-    // 文件名中无有效扩展名，尝试从 MIME 类型中提取
-    const typePart = fileType.split('/').pop();
-    if (typePart && typePart !== fileType) {
-        return typePart;
-    }
-    return 'bin';
-}
-
-
 
 /**
  * 从图片文件头部提取尺寸信息
@@ -338,17 +397,19 @@ export async function purgeCDNCache(env, cdnUrl, url, normalizedFolder) {
     await purgePublicFileListCache(url.origin, normalizedFolder);
 }
 
-// 结束上传：清除缓存，维护索引
-export async function endUpload(context, fileId, metadata) {
+// 站内审核可能再次更新标签，在审核结束后同步最终元数据。
+export async function endUpload(context, fileId, metadata, changes) {
     const { env, url } = context;
+
+    await changes.flush();
 
     // 清除CDN缓存
     const cdnUrl = `https://${url.hostname}/file/${fileId}`;
     const normalizedFolder = sanitizeUploadFolder(url.searchParams.get('uploadFolder') || '');
     await purgeCDNCache(env, cdnUrl, url, normalizedFolder);
 
-    // 更新文件索引（索引更新时会自动计算容量统计）
-    await addFileToIndex(context, fileId, metadata);
+    // 上传成功后在后台生成标签和图片描述。
+    await analyzeUploadedImage(context, fileId, metadata);
 }
 
 // 从 request 中解析 ip 地址
@@ -463,6 +524,34 @@ export async function buildUniqueFileId(context, fileName, fileType = 'applicati
             throw new Error('无法生成唯一的文件ID');
         }
     }
+}
+
+export function selectUploadChannel(settings, name, { allowFallback = false } = {}) {
+    const { channels, loadBalance } = settings;
+    if (name) {
+        const selected = channels.find(channel => channel.name === name);
+        if (selected || !allowFallback) return selected;
+    }
+    return loadBalance?.enabled ? channels[Math.floor(Math.random() * channels.length)] : channels[0];
+}
+
+// 分块会话固定 HF 渠道，避免负载均衡或切换上传偏好导致后续分块写到另一个桶。
+export function bindChunkChannel(context, session) {
+    if (session.uploadChannel === 'huggingface') {
+        const channel = context.uploadConfig.huggingface.channels.find(item => item.name === session.channelName);
+        if (channel?.storageType !== 'bucket') throw new Error('Hugging Face bucket is unavailable.');
+        context.hfBucket = hfBucketAsS3(channel);
+        return 's3';
+    }
+    context.specifiedChannelName = context.url.searchParams.get('channelName') || session.channelName || '';
+    return context.url.searchParams.get('uploadChannel') || session.uploadChannel || 'telegram';
+}
+
+export function multipartS3Channel(context, uploadId) {
+    if (context.hfBucket) return context.hfBucket;
+    const { channels, loadBalance } = context.uploadConfig.s3;
+    return channels.find(channel => channel.name === context.specifiedChannelName)
+        || selectConsistentChannel(channels, uploadId, loadBalance.enabled);
 }
 
 // 基于uploadId的一致性渠道选择

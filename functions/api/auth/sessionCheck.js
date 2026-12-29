@@ -9,8 +9,17 @@ import { fetchSecurityConfig } from "../../utils/sysConfig.js";
 export async function onRequestGet(context) {
     const { request, env } = context;
 
-    // 读取安全配置，判断是否需要认证
-    const securityConfig = await fetchSecurityConfig(env);
+    let securityConfig, sessionResult;
+    try {
+        securityConfig = await fetchSecurityConfig(env, { throwOnError: true });
+        sessionResult = await validateAnySession(env, request);
+    } catch (error) {
+        console.error('Session check unavailable:', error);
+        return new Response(JSON.stringify({ error: 'Session check unavailable' }), {
+            status: 503,
+            headers: { 'Content-Type': 'application/json' },
+        });
+    }
     const adminUsername = securityConfig.auth.admin.adminUsername;
     const adminPassword = securityConfig.auth.admin.adminPassword;
     const userAuthCode = securityConfig.auth.user.authCode;
@@ -18,8 +27,6 @@ export async function onRequestGet(context) {
     const adminRequired = !!(adminUsername && adminUsername.trim()) || !!(adminPassword && adminPassword.trim());
     const userRequired = !!(userAuthCode && userAuthCode.trim());
 
-    // 检查会话
-    const sessionResult = await validateAnySession(env, request);
     if (sessionResult.valid) {
         return new Response(JSON.stringify({
             valid: true,
